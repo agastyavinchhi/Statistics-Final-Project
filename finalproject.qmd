@@ -1,0 +1,214 @@
+---
+title: "IDS 702 Project Report"
+author: "Agastya Vinchhi, Steven Xu, Zhuotong Xie, Gulnar Gasimzade"
+format: pdf
+editor: visual
+execute:
+  echo: FALSE
+  message: FALSE
+  warning: FALSE
+---
+
+## Model Formulation
+
+We model confidence in the scientific community (`consci`) with an ordinal logistic (proportional odds) regression. The outcome has three ordered levels: hardly any \< only some \< a great deal. $\beta_{0j}$ is the cutpoint for level $j$, and a positive $\beta$ means higher odds of being in a higher confidence category. The main parameter of interest is $\beta_3$, the education × party interaction.
+
+$$\begin{aligned}
+\text{logit}\big[P(\text{Confidence in Science} \le j)\big] = \beta_{0j} - \big(
+&\beta_1\,\text{Highest Degree} + \beta_2\,\text{Political Party} \\
+&+ \beta_3\,(\text{Highest Degree} \times \text{Political Party}) \\
+&+ \beta_4\,\text{Age} + \beta_5\,\text{Family Income} \\
+&+ \beta_6\,\text{Number of Children} + \beta_7\,\text{Mother's Years of Education} \\
+&+ \beta_8\,\text{Daily TV Hours} + \beta_9\,\text{Sex} + \beta_{10}\,\text{Race} \\
+&+ \beta_{11}\,\text{Region} + \beta_{12}\,\text{Religious Attendance} \\
+&+ \beta_{13}\,\text{Political Views} + \beta_{14}\,\text{Work Status}\big)
+\end{aligned}$$
+
+## Setup
+
+```{r}
+# Libraries
+library(MASS)
+library(haven)
+library(dplyr)
+library(ggplot2)
+library(scales)
+library(RColorBrewer)
+library(brant)
+library(car)
+```
+
+These packages cover reading the Stata file (`haven`), data manipulation (`dplyr`), plotting (`ggplot2`, `scales`, `RColorBrewer`), fitting the ordinal model (`MASS::polr`) and checking its assumptions (`brant`, `car`).
+
+## Data Import and Cleaning
+
+```{r}
+# Initial data cleaning
+gss <- read_dta("GSS2024.dta")
+
+vars <- c("consci", "degree", "partyid", "sex", "race", "region", "attend",
+          "polviews", "wrkstat",
+          "age", "realinc", "childs", "maeduc", "tvhours")
+
+gss_clean <- gss |>
+  dplyr::select(any_of(vars)) |>
+  mutate(
+    across(c(consci, degree, partyid, sex, race, region, attend,
+             polviews, wrkstat), as_factor),
+    across(c(age, realinc, childs, maeduc, tvhours),
+           ~ as.numeric(zap_labels(.x)))
+  )
+```
+
+We read the 2024 GSS (3,986 respondents) and keep the outcome, the two main predictors and the twelve controls. Categorical variables are converted to labelled factors, and continuous variables are stripped of their Stata labels and stored as numbers.
+
+### Data Snapshot
+
+```{r}
+# Snapshot of data
+head(gss_clean)
+```
+
+The first rows show that the categorical variables still include non-substantive codes such as "iap", "don't know" and "skipped on web". These are treated as missing when the modeling data are prepared.
+
+## Exploratory Data Analysis
+
+### Distribution of the Outcome
+
+```{r}
+# 1.Marginal distribution of the outcome variable (Confidence in Science)
+gss_clean |>
+  filter(consci %in% c("hardly any", "only some", "a great deal")) |>
+  mutate(consci = factor(consci, levels = c("hardly any", "only some", "a great deal"))) |>
+  ggplot(aes(x = consci)) +
+  geom_bar(fill = "#34495E", width = 0.55) +
+  theme_minimal(base_size = 11) +
+  labs(
+    title = "Figure 1: Distribution of Confidence in Science",
+    x = "Confidence Level",
+    y = "Count"
+  )
+```
+
+Of the 2,565 valid responses, most respondents have "only some" confidence (1,306), followed by "a great deal" (926). Only 333 have "hardly any". The lowest category is small, which matters for the proportional odds checks.
+
+### Confidence by Education and Political Party
+
+```{r}
+# 2.Key relationship: Confidence across education levels by political affiliation
+valid_degrees <- c("less than high school", "high school", "associate/junior college", "bachelor's", "graduate")
+
+gss_clean |>
+  filter(
+    consci %in% c("hardly any", "only some", "a great deal"),
+    degree %in% valid_degrees
+  ) |>
+  mutate(
+    consci = factor(consci, levels = c("hardly any", "only some", "a great deal")),
+    degree = factor(degree, levels = valid_degrees),
+    party_group = case_when(
+      grepl("democrat", tolower(as.character(partyid))) ~ "Democrat",
+      grepl("republican", tolower(as.character(partyid))) ~ "Republican",
+      grepl("ind", tolower(as.character(partyid))) ~ "Independent",
+      TRUE ~ NA_character_
+    )
+  ) |>
+  filter(!is.na(party_group)) |>
+  ggplot(aes(x = degree, fill = consci)) +
+  geom_bar(position = "fill", alpha = 0.85) +
+  facet_wrap(~ party_group) +
+  scale_y_continuous(labels = scales::percent_format()) +
+  scale_fill_brewer(palette = "Blues") +
+  theme_minimal(base_size = 10) +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    legend.position = "bottom"
+  ) +
+  labs(
+    title = "Figure 2: Confidence in Science across Education by Political Party",
+    x = "Education Level",
+    y = "Percentage",
+    fill = "Confidence"
+  )
+```
+
+Before adjusting for anything else, the share with "a great deal" of confidence rises with education in every party. The rise is steepest among Democrats (33% with less than high school to 68% with a graduate degree) and Independents (18% to 50%), and much flatter among Republicans (21–31%). This raw pattern motivates the education × party interaction in the model.
+
+## Model Fitting
+
+### Preparing the Modeling Data
+
+```{r}
+# Model data preparation
+missing_codes <- c("iap", "don't know", "skipped on web", "no answer", "other party")
+
+model_data <- gss_clean |>
+  mutate(across(where(is.factor), ~ droplevels(replace(.x, .x %in% missing_codes, NA)))) |>
+  mutate(
+    consci = factor(consci, levels = c("hardly any", "only some", "a great deal"), ordered = TRUE),
+    degree = as.numeric(degree) - 1,
+    party_group = case_when(
+      grepl("democrat", tolower(as.character(partyid))) ~ "Democrat",
+      grepl("republican", tolower(as.character(partyid))) ~ "Republican",
+      grepl("ind", tolower(as.character(partyid))) ~ "Independent"
+    ),
+    party_group = relevel(factor(party_group), ref = "Independent"),
+    attend = as.numeric(attend) - 1,
+    polviews = as.numeric(polviews),
+    realinc = realinc / 10000
+  ) |>
+  dplyr::select(consci, degree, party_group, age, realinc, childs, maeduc, tvhours,
+         sex, race, region, attend, polviews, wrkstat) |>
+  na.omit()
+```
+
+Non-substantive answers and "other party" are set to missing. `consci` becomes an ordered factor, party is grouped into Democrat / Independent / Republican with Independent as the reference, and `degree` (0–4), `attend` (0–8) and `polviews` (1–7) are numeric scores so each has a single coefficient. Income is in \$10,000 units. Dropping incomplete rows leaves 901 respondents, mainly because `tvhours` was only asked of part of the sample.
+
+### Fitting the Ordinal Logistic Regression
+
+```{r}
+# Model fitting: ordinal logistic regression
+model <- polr(consci ~ degree * party_group + age + realinc + childs + maeduc +
+                tvhours + sex + race + region + attend + polviews + wrkstat,
+              data = model_data, Hess = TRUE)
+
+# Coefficient table with p-values
+coefs <- coef(summary(model))
+p_values <- 2 * pnorm(abs(coefs[, "t value"]), lower.tail = FALSE)
+round(cbind(coefs, "p value" = p_values), 4)
+```
+
+The education × party interaction is not significant (p = 0.17 for Democrats, p = 0.44 for Republicans). Education on its own is borderline for Independents (p = 0.058). Democrats (OR ≈ 3.2) and higher income are associated with more confidence, while more conservative views, being female and being Black are associated with less. Once ideology and the other controls are included, the steep education gradient among Democrats seen in Figure 2 largely disappears.
+
+## Model Assumptions
+
+### Proportional Odds
+
+```{r}
+# 1. Proportional odds (Brant test): p < 0.05 means that term violates the assumption
+brant::brant(model)
+```
+
+The omnibus Brant test does not reject proportional odds (χ² = 30.7, df = 25, p = 0.20). The Republican indicator is the one term that violates it individually (p ≈ 0.005). Because some predictor–outcome combinations are sparse, the test is approximate.
+
+### Multicollinearity
+
+```{r}
+# 2. Multicollinearity: VIF of the main-effects model (the interaction inflates VIF by construction)
+car::vif(polr(consci ~ degree + party_group + age + realinc + childs + maeduc +
+           tvhours + sex + race + region + attend + polviews + wrkstat,
+         data = model_data, Hess = TRUE))
+```
+
+All adjusted GVIFs are below 1.5, well under the threshold of 5, so multicollinearity is not a concern. VIF is computed without the interaction term because an interaction always inflates VIF for its component variables.
+
+### Linearity of Continuous Predictors
+
+```{r}
+# 3. Linearity of continuous predictors: add squared terms, compare with likelihood-ratio test
+model_sq <- update(model, . ~ . + I(age^2) + I(realinc^2) + I(childs^2) +
+                     I(maeduc^2) + I(tvhours^2))
+anova(model, model_sq)
+```
+
+Adding squared terms for age, income, number of children, mother's education and TV hours does not improve fit (χ² = 2.53, df = 5, p = 0.77), so the linear terms are adequate. Independence of observations is supported by the GSS's probability sampling design rather than a statistical test.
