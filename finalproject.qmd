@@ -180,6 +180,17 @@ round(cbind(coefs, "p value" = p_values), 4)
 
 The education × party interaction is not significant (p = 0.17 for Democrats, p = 0.44 for Republicans). Education on its own is borderline for Independents (p = 0.058). Democrats (OR ≈ 3.2) and higher income are associated with more confidence, while more conservative views, being female and being Black are associated with less. Once ideology and the other controls are included, the steep education gradient among Democrats seen in Figure 2 largely disappears.
 
+### Exploratory Education × Political Ideology Interaction
+
+We examine whether the association between education and confidence in the scientific community varies by political ideology, while accounting for party identification and the other covariates in the original model.
+
+```{r}
+model_ideology <- update(model, . ~ . + degree:polviews)
+anova(model, model_ideology)
+```
+
+In an exploratory analysis, adding the education × political ideology interaction yielded a likelihood-ratio statistic of 0.054 with 1 degree of freedom (p = 0.816). After accounting for party identification and the other covariates, we found little evidence that the association between education and confidence in the scientific community varied by political ideology.
+
 ## Model Assumptions
 
 ### Proportional Odds
